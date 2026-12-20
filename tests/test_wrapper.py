@@ -107,3 +107,79 @@ def test_billing_lists_only_billed_checks_per_org(wrapper):
 
 def test_billing_requires_org_header(wrapper):
     assert_envelope(wrapper.get("/v1/billing"), http_status=400, error_code="MALFORMED_REQUEST", billed=False)
+
+
+def sub(org="org_demo", sid="s-1"):
+    return {"X-Org-Id": org, "X-Submission-Id": sid}
+
+
+def test_replay_returns_original_without_second_charge(wrapper, provider):
+    first = post(wrapper, headers=sub()).json()
+    replay = assert_envelope(post(wrapper, " 27brkn2014pc481", headers=sub()), http_status=200,
+                             error_code=None, billed=False, replayed=True)
+    assert replay["data"] == first["data"] and replay["message"] == first["message"]
+    assert provider.get("/_usage").json()["billable_calls"] == 1
+    assert wrapper.get("/v1/billing", headers=H).json()["total"] == "6.00"
+
+
+def test_no_match_is_replayed_too(wrapper):
+    post(wrapper, "27BRKN2014PC310", headers=sub())
+    assert_envelope(post(wrapper, "27BRKN2014PC310", headers=sub()), http_status=200,
+                    error_code="NO_MATCH", billed=False, replayed=True)
+
+
+@pytest.mark.parametrize("other", [{"reg": LL}, {"reg": PC, "purpose": "other"}, {"reg": PC, "extra": 1}])
+def test_same_submission_id_different_body_conflicts(wrapper, other):
+    post(wrapper, purpose="a", headers=sub())
+    reg = other.pop("reg")
+    assert_envelope(post(wrapper, reg, headers=sub(), **{"purpose": "b", **other}), http_status=409,
+                    error_code="SUBMISSION_CONFLICT", billed=False)
+    assert len(wrapper.get("/v1/billing", headers=H).json()["charges"]) == 1
+
+
+def test_submission_ids_are_per_org(wrapper):
+    post(wrapper, headers=sub("org_a"))
+    body = assert_envelope(post(wrapper, LL, headers=sub("org_b")), http_status=200, error_code=None, billed=True)
+    assert body["data"]["entity_name"] == "QUORVIN TEXTILES LLP"
+
+
+def test_errors_are_not_remembered(wrapper, provider):
+    provider.post("/_mode/outage")
+    assert_envelope(post(wrapper, headers=sub()), http_status=502, error_code="REGISTRY_FAILURE", billed=False)
+    provider.post("/_mode/normal")
+    assert_envelope(post(wrapper, headers=sub()), http_status=200, error_code=None, billed=True)
+
+
+def test_request_validation_runs_before_submission_lookup(wrapper):
+    post(wrapper, headers=sub())
+    assert_envelope(post(wrapper, "bad", headers=sub()), http_status=400, error_code="MALFORMED_REQUEST", billed=False)
+    assert_envelope(post(wrapper, LL, headers={"X-Submission-Id": "s-1"}), http_status=400,
+                    error_code="MALFORMED_REQUEST", billed=False)
+
+
+def test_in_flight_duplicate_waits_and_replays(wrapper, provider):
+    import threading
+    import time
+
+    from wrapper import app as wrapper_app
+
+    real_lookup, gate = wrapper_app.lookup, threading.Event()
+
+    def slow_lookup(reg):
+        gate.wait(2)
+        return real_lookup(reg)
+
+    wrapper_app.lookup = slow_lookup
+    out = []
+    threads = [threading.Thread(target=lambda: out.append(post(wrapper, headers=sub()))) for _ in range(2)]
+    threads[0].start()
+    time.sleep(0.2)
+    threads[1].start()
+    time.sleep(0.2)
+    gate.set()
+    for t in threads:
+        t.join()
+    assert sorted(r.json().get("replayed", False) for r in out) == [False, True]
+    assert all(r.json()["status"] == "success" for r in out)
+    assert provider.get("/_usage").json()["billable_calls"] == 1
+    assert wrapper.get("/v1/billing", headers=H).json()["total"] == "6.00"

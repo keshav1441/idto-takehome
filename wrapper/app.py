@@ -1,5 +1,6 @@
 """Standard registry-validation API in front of the third-party provider."""
 
+import json
 import logging
 import os
 import re
@@ -27,6 +28,8 @@ http = httpx.Client(timeout=3.5)
 PRICE = Decimal("6.00")
 _lock = threading.Lock()
 _ledger: list[dict] = []  # shortcut: in memory and unbounded; move to a database before real traffic
+_done: dict = {}  # (org, submission id) -> (body fingerprint, result); successes only. shortcut: in memory, unbounded and per process; use a shared store with a TTL before running several workers
+_inflight: dict = {}  # (org, submission id) -> (fingerprint, Event)
 
 
 class ValidateRequest(BaseModel):
@@ -112,6 +115,41 @@ def lookup(reg: str) -> dict | None:
     return parse_provider(body)
 
 
+def run_lookup(org: str, submission_id: str | None, reg: str):
+    """One real attempt: call the provider, charge if billable. Returns (error_code, message, data)."""
+    started = time.monotonic()
+    try:
+        entity = lookup(reg)
+        if entity is None:
+            result = ("NO_MATCH", "No company matches this registration number.", None)
+        else:
+            result = (None, "Company found.", {"registration_number_masked": mask(reg), **entity})
+    except Fail as fail:
+        result = (fail.error_code, fail.message, None)
+    log.info("validate org=%s submission_id=%s reg=%s error_code=%s elapsed_ms=%d",
+             org, submission_id, mask(reg), result[0], (time.monotonic() - started) * 1000)
+    if result[0] in SUCCESS_CODES:
+        with _lock:
+            _ledger.append({"org_id": org, "submission_id": submission_id, "error_code": result[0], "amount": PRICE})
+    return result
+
+
+def claim(key: tuple, fingerprint: str):
+    """Returns ("done", result) | ("conflict", None) | ("owner", event). Waits while another request is in flight."""
+    while True:
+        with _lock:
+            if key in _done:
+                fp, result = _done[key]
+                return ("done", result) if fp == fingerprint else ("conflict", None)
+            if key not in _inflight:
+                _inflight[key] = (fingerprint, threading.Event())
+                return "owner", _inflight[key][1]
+            fp, event = _inflight[key]
+            if fp != fingerprint:
+                return "conflict", None
+        event.wait()  # first request finished: loop to replay it, or to retry afresh if it errored
+
+
 @app.post("/v1/validate")
 def validate(body: ValidateRequest, x_org_id: str | None = Header(None),
              x_submission_id: str | None = Header(None)):
@@ -121,25 +159,32 @@ def validate(body: ValidateRequest, x_org_id: str | None = Header(None),
     reg = body.registration_number.strip().upper()
     if not REG_RE.match(reg):
         return bad_request("registration_number must be 15 characters: 2 digits, 4 letters, 4 digits, 2 letters, 3 digits.")
+    sub = (x_submission_id or "").strip() or None
+    if sub is None:
+        return envelope(*run_lookup(org, None, reg))
 
-    started = time.monotonic()
+    key = (org, sub)
+    fingerprint = json.dumps({**body.model_dump(), "registration_number": reg}, sort_keys=True, default=str)
+    state, value = claim(key, fingerprint)
+    if state == "conflict":
+        return envelope("SUBMISSION_CONFLICT", "This X-Submission-Id was already used with a different request body.",
+                        billed=False)
+    if state == "done":
+        error_code, message, data = value
+        log.info("replay org=%s submission_id=%s reg=%s", org, sub, mask(reg))
+        return envelope(error_code, message, data, billed=False, replayed=True)
     try:
-        entity = lookup(reg)
-        if entity is None:
-            error_code, message, data = "NO_MATCH", "No company matches this registration number.", None
-        else:
-            error_code, message = None, "Company found."
-            data = {"registration_number_masked": mask(reg), **entity}
-    except Fail as fail:
-        error_code, message, data = fail.error_code, fail.message, None
-    log.info("validate org=%s reg=%s error_code=%s elapsed_ms=%d",
-             org, mask(reg), error_code, (time.monotonic() - started) * 1000)
-    billed = error_code in SUCCESS_CODES
-    if billed:
+        result = run_lookup(org, sub, reg)
+        if result[0] in SUCCESS_CODES:
+            with _lock:
+                _done[key] = (fingerprint, result)
+    finally:
         with _lock:
-            _ledger.append({"org_id": org, "submission_id": (x_submission_id or "").strip() or None,
-                            "error_code": error_code, "amount": PRICE})
-    return envelope(error_code, message, data, billed=billed)
+            del _inflight[key]
+        value.set()
+    return envelope(*result)
+
+
 
 
 @app.get("/v1/billing")
