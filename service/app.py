@@ -3,6 +3,7 @@
 import logging
 import os
 import time
+from datetime import datetime
 
 import httpx
 from fastapi import FastAPI, Header
@@ -18,6 +19,27 @@ log = logging.getLogger("regcheck")
 app = FastAPI(title="Registry check service v2")
 http = httpx.Client(timeout=45)
 LEDGER: list[dict] = []
+
+
+class Unusable(Exception):
+    """The provider answered 200 DONE but not in a shape we can read."""
+
+
+def read_entity(entity) -> dict:
+    """The provider sends two shapes: PascalCase with DD/MM/YYYY, and snake_case with YYYY-MM-DD (LLPs)."""
+    try:
+        name = entity.get("EntityName", entity.get("entity_name"))
+        status = entity.get("EntityStatus", entity.get("entity_status"))
+        if "IncorpDate" in entity:
+            date = entity["IncorpDate"]
+            datetime.strptime(date, "%d/%m/%Y")
+        else:
+            date = datetime.strptime(entity["incorp_date"], "%Y-%m-%d").strftime("%d/%m/%Y")
+    except (AttributeError, KeyError, TypeError, ValueError):
+        raise Unusable from None
+    if not (isinstance(name, str) and name and isinstance(status, str) and status):
+        raise Unusable
+    return {"entity_name": name, "incorporated_on": date, "entity_status": status}
 
 
 class CheckRequest(BaseModel):
@@ -60,10 +82,11 @@ def check(req: CheckRequest, x_org_id: str = Header(...), x_submission_id: str |
             "status": "success",
             "error_code": None,
             "message": "Company found.",
-            "data": {"registration_number": req.registration_number, "entity_name": entity["EntityName"],
-                     "incorporated_on": entity["IncorpDate"], "entity_status": entity["EntityStatus"]},
+            "data": {"registration_number": req.registration_number, **read_entity(entity)},
             "billed": True,
         }
+    except Unusable:
+        return source_fault(billed=False)
     finally:
         book_charge(x_org_id, x_submission_id)
 
