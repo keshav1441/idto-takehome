@@ -84,3 +84,26 @@ def test_logs_hold_no_full_registration_number_or_provider_body(wrapper, caplog)
     caplog.set_level("INFO")
     post(wrapper)
     assert PC not in caplog.text and "QUORVIN" not in caplog.text and "27**********481" in caplog.text
+
+
+def test_billing_stores_trimmed_or_null_submission_id(wrapper):
+    post(wrapper, headers={**H, "X-Submission-Id": "  s-9 "})
+    post(wrapper, headers={**H, "X-Submission-Id": "   "})
+    ids = [c["submission_id"] for c in wrapper.get("/v1/billing", headers=H).json()["charges"]]
+    assert ids == ["s-9", None]
+
+
+def test_billing_lists_only_billed_checks_per_org(wrapper):
+    post(wrapper, headers={**H, "X-Submission-Id": "s-1"})
+    post(wrapper, "27BRKN2014PC310")
+    post(wrapper, "27BRKN2014PC777")  # provider failure: not charged
+    post(wrapper, headers={"X-Org-Id": "org_other"})
+    body = wrapper.get("/v1/billing", headers=H).json()
+    assert body["total"] == "12.00" and body["currency"] == "INR"
+    assert [(c["submission_id"], c["error_code"], c["amount"]) for c in body["charges"]] == [
+        ("s-1", None, "6.00"), (None, "NO_MATCH", "6.00")]
+    assert wrapper.get("/v1/billing", headers={"X-Org-Id": "org_new"}).json()["total"] == "0.00"
+
+
+def test_billing_requires_org_header(wrapper):
+    assert_envelope(wrapper.get("/v1/billing"), http_status=400, error_code="MALFORMED_REQUEST", billed=False)

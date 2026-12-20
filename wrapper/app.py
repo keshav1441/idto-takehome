@@ -3,9 +3,11 @@
 import logging
 import os
 import re
+import threading
 import time
 import uuid
 from datetime import datetime
+from decimal import Decimal
 
 import httpx
 from fastapi import FastAPI, Header, Request
@@ -22,6 +24,9 @@ log = logging.getLogger("wrapper")
 
 app = FastAPI(title="Registry validation API")
 http = httpx.Client(timeout=3.5)
+PRICE = Decimal("6.00")
+_lock = threading.Lock()
+_ledger: list[dict] = []  # shortcut: in memory and unbounded; move to a database before real traffic
 
 
 class ValidateRequest(BaseModel):
@@ -129,4 +134,21 @@ def validate(body: ValidateRequest, x_org_id: str | None = Header(None),
         error_code, message, data = fail.error_code, fail.message, None
     log.info("validate org=%s reg=%s error_code=%s elapsed_ms=%d",
              org, mask(reg), error_code, (time.monotonic() - started) * 1000)
-    return envelope(error_code, message, data, billed=error_code in SUCCESS_CODES)
+    billed = error_code in SUCCESS_CODES
+    if billed:
+        with _lock:
+            _ledger.append({"org_id": org, "submission_id": (x_submission_id or "").strip() or None,
+                            "error_code": error_code, "amount": PRICE})
+    return envelope(error_code, message, data, billed=billed)
+
+
+@app.get("/v1/billing")
+def billing(x_org_id: str | None = Header(None)):
+    org = (x_org_id or "").strip()
+    if not org:
+        return bad_request("The X-Org-Id header is required.")
+    with _lock:
+        rows = [r for r in _ledger if r["org_id"] == org]
+    return {"org_id": org, "currency": "INR", "total": f"{sum((r['amount'] for r in rows), Decimal('0')):.2f}",
+            "charges": [{"submission_id": r["submission_id"], "error_code": r["error_code"],
+                         "amount": f"{r['amount']:.2f}"} for r in rows]}
