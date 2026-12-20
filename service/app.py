@@ -7,8 +7,9 @@ from datetime import datetime
 
 import httpx
 from fastapi import FastAPI, Header
-from fastapi.responses import JSONResponse
 from pydantic import BaseModel
+
+from common.envelope import SUCCESS_CODES, envelope
 
 PROVIDER_URL = os.environ.get("PROVIDER_URL", "http://127.0.0.1:9000")
 PRICE_PER_CHECK = 6.00
@@ -52,12 +53,31 @@ def book_charge(org_id: str, submission_id: str | None) -> None:
     log.info("charge_booked org=%s submission_id=%s amount=%.2f", org_id, submission_id, PRICE_PER_CHECK)
 
 
-def source_fault(billed: bool) -> JSONResponse:
-    return JSONResponse(
-        {"status": "error", "error_code": "REGISTRY_FAILURE", "message": "The registry lookup could not be completed.",
-         "data": None, "billed": billed},
-        status_code=502,
-    )
+def outcome(resp: httpx.Response) -> tuple[str | None, str, dict | None]:
+    """Provider answer -> (error_code, message, data). Only found and NO_MATCH are billable."""
+    if resp.status_code == 429:
+        return "REGISTRY_THROTTLED", "Too many requests. Please slow down and retry later.", None
+    failure = ("REGISTRY_FAILURE", "The registry lookup could not be completed.", None)
+    if resp.status_code != 200:
+        return failure
+    try:
+        body = resp.json()
+        state = body.get("state")
+        if state == "FAILED":
+            code = body.get("code")
+            if code == "E117":
+                return "MALFORMED_REQUEST", "The registration number was not accepted.", None
+            if code == "E388":
+                return "REGISTRY_THROTTLED", "Too many requests. Please slow down and retry later.", None
+            return failure
+        if state != "DONE":
+            return failure
+        entity = body.get("entity")
+        if entity is None:
+            return "NO_MATCH", "No company matches this registration number.", None
+        return None, "Company found.", read_entity(entity)
+    except (ValueError, AttributeError, Unusable):
+        return failure
 
 
 @app.post("/screen")
@@ -68,27 +88,12 @@ def check(req: CheckRequest, x_org_id: str = Header(...), x_submission_id: str |
     resp = http.post(f"{PROVIDER_URL}/api/v3/entity/fetch", json={"brn": req.registration_number})
     log.info("source_reply http=%s elapsed_ms=%d body=%s",
              resp.status_code, (time.monotonic() - started) * 1000, resp.text)
-    if resp.status_code != 200:
-        return source_fault(billed=False)
-    body = resp.json()
-    try:
-        if body.get("state") == "FAILED":
-            return source_fault(billed=True)
-        entity = body.get("entity")
-        if entity is None:
-            return {"status": "success", "error_code": "NO_MATCH",
-                    "message": "No company matches this registration number.", "data": None, "billed": True}
-        return {
-            "status": "success",
-            "error_code": None,
-            "message": "Company found.",
-            "data": {"registration_number": req.registration_number, **read_entity(entity)},
-            "billed": True,
-        }
-    except Unusable:
-        return source_fault(billed=False)
-    finally:
+    error_code, message, data = outcome(resp)
+    if data:
+        data = {"registration_number": req.registration_number, **data}
+    if error_code in SUCCESS_CODES:
         book_charge(x_org_id, x_submission_id)
+    return envelope(error_code, message, data)
 
 
 @app.get("/charge-log")
