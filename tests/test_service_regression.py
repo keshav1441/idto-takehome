@@ -54,3 +54,62 @@ def test_provider_errors_map_to_envelope_codes(service, provider):
     response = screen(service)
     assert (response.status_code, response.json()["billed"]) == (502, False)
     assert service.get("/charge-log", headers=H).json() == []
+
+
+# Cause 4: X-Submission-Id was ignored, so every retry was a new lookup and a new charge
+def test_retry_with_same_submission_id_is_free(service, provider):
+    first = screen(service).json()
+    for _ in range(4):
+        retry = screen(service)
+        assert retry.json()["billed"] is False and retry.json().get("replayed") is True
+        assert retry.json()["data"] == first["data"]
+    assert len(service.get("/charge-log", headers=H).json()) == 1
+    assert provider.get("/_usage").json()["billable_calls"] == 1
+
+
+def test_submission_id_with_other_body_conflicts(service):
+    screen(service)
+    assert screen(service, LL).status_code == 409
+
+
+def test_submission_ids_are_per_org(service):
+    screen(service)
+    other = screen(service, headers={"X-Org-Id": "org_b", "X-Submission-Id": "SUB-1"})
+    assert other.json()["billed"] is True and not other.json().get("replayed")
+
+
+def test_registration_number_is_normalised_once(service):
+    response = screen(service, "  27brkn2014pc481 ")
+    assert response.status_code == 200, response.text
+    assert response.json()["data"]["registration_number"] == PC
+
+
+def test_bad_requests_are_400_envelopes(service):
+    assert screen(service, "bad").json()["error_code"] == "MALFORMED_REQUEST"
+    assert screen(service, headers={}).status_code == 400
+    assert service.post("/screen", content=b"nope", headers=H).status_code == 400
+
+
+def test_duplicate_while_first_is_in_flight_waits_and_replays(service, provider, monkeypatch):
+    import threading
+    import time
+
+    real_post, gate = provider.post, threading.Event()
+
+    def slow_post(*args, **kwargs):
+        gate.wait(2)
+        return real_post(*args, **kwargs)
+
+    monkeypatch.setattr(provider, "post", slow_post)
+    out = []
+    threads = [threading.Thread(target=lambda: out.append(screen(service).json())) for _ in range(2)]
+    threads[0].start()
+    time.sleep(0.2)
+    threads[1].start()
+    time.sleep(0.2)
+    gate.set()
+    for t in threads:
+        t.join()
+    assert sorted(bool(r.get("replayed")) for r in out) == [False, True]
+    assert len(service.get("/charge-log", headers=H).json()) == 1
+    assert provider.get("/_usage").json()["billable_calls"] == 1
