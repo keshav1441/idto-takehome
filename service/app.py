@@ -32,6 +32,10 @@ _done: dict = {}  # (org, submission id) -> (fingerprint, result); successes onl
 _inflight: dict = {}  # (org, submission id) -> (fingerprint, Event)
 
 
+def mask(reg: str) -> str:
+    return reg[:2] + "*" * 10 + reg[-3:]
+
+
 class Unusable(Exception):
     """The provider answered 200 DONE but not in a shape we can read."""
 
@@ -106,9 +110,8 @@ def claim(key: tuple, fingerprint: str):
         event.wait()  # first request finished: replay it, or retry afresh if it errored
 
 
-def run_check(org: str, submission_id: str | None, req: CheckRequest, reg: str):
-    log.info("request received org=%s submission_id=%s registration_number=%s director_name=%s",
-             org, submission_id, req.registration_number, req.director_name)
+def run_check(org: str, submission_id: str | None, reg: str):
+    log.info("request received org=%s submission_id=%s reg=%s", org, submission_id, mask(reg))
     started = time.monotonic()
     # Fresh X-Call-Id per request: the provider's keys are shared across all our customers.
     try:
@@ -120,8 +123,7 @@ def run_check(org: str, submission_id: str | None, req: CheckRequest, reg: str):
     except httpx.HTTPError:
         log.warning("source_unreachable org=%s submission_id=%s", org, submission_id)
         return "REGISTRY_FAILURE", "The registry could not be reached.", None
-    log.info("source_reply http=%s elapsed_ms=%d body=%s",
-             resp.status_code, (time.monotonic() - started) * 1000, resp.text)
+    log.info("source_reply http=%s elapsed_ms=%d", resp.status_code, (time.monotonic() - started) * 1000)
     error_code, message, data = outcome(resp)
     if data:
         data = {"registration_number": reg, **data}
@@ -146,7 +148,7 @@ def check(req: CheckRequest, x_org_id: str | None = Header(None), x_submission_i
                         "4 digits, 2 letters, 3 digits.", billed=False)
     sub = (x_submission_id or "").strip() or None
     if sub is None:
-        return envelope(*run_check(org, None, req, reg))
+        return envelope(*run_check(org, None, reg))
     key, fingerprint = (org, sub), json.dumps([reg, req.director_name])
     state, value = claim(key, fingerprint)
     if state == "conflict":
@@ -155,7 +157,7 @@ def check(req: CheckRequest, x_org_id: str | None = Header(None), x_submission_i
     if state == "done":
         return envelope(*value, billed=False, replayed=True)
     try:
-        result = run_check(org, sub, req, reg)
+        result = run_check(org, sub, reg)
         if result[0] in SUCCESS_CODES:
             with _lock:
                 _done[key] = (fingerprint, result)

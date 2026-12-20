@@ -136,3 +136,10 @@ def test_provider_unreachable_is_a_502(service, provider, monkeypatch):
 
     monkeypatch.setattr(provider, "post", refuse)
     assert screen(service).status_code == 502
+
+
+# Cause 5: logs held full registration numbers, director names and raw provider bodies
+def test_logs_hold_no_personal_data(service, caplog):
+    caplog.set_level("INFO")
+    screen(service, director_name="OMKAR VELANKAR")
+    assert PC not in caplog.text and "OMKAR" not in caplog.text and "QUORVIN" not in caplog.text
