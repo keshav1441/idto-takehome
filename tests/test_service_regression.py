@@ -113,3 +113,26 @@ def test_duplicate_while_first_is_in_flight_waits_and_replays(service, provider,
     assert sorted(bool(r.get("replayed")) for r in out) == [False, True]
     assert len(service.get("/charge-log", headers=H).json()) == 1
     assert provider.get("/_usage").json()["billable_calls"] == 1
+
+
+# Cause 1: a provider that stalls or is unreachable crashed or hung us instead of a clean, unbilled error
+def test_provider_timeout_is_a_504_and_not_charged(service, provider, monkeypatch):
+    import httpx
+
+    def stall(*args, **kwargs):
+        raise httpx.ReadTimeout("stalled")
+
+    monkeypatch.setattr(provider, "post", stall)
+    response = screen(service)
+    assert (response.status_code, response.json()["error_code"], response.json()["billed"]) == (504, "REGISTRY_TIMEOUT", False)
+    assert service.get("/charge-log", headers=H).json() == []
+
+
+def test_provider_unreachable_is_a_502(service, provider, monkeypatch):
+    import httpx
+
+    def refuse(*args, **kwargs):
+        raise httpx.ConnectError("down")
+
+    monkeypatch.setattr(provider, "post", refuse)
+    assert screen(service).status_code == 502

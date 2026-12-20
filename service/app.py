@@ -23,7 +23,8 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name
 log = logging.getLogger("regcheck")
 
 app = FastAPI(title="Registry check service v2")
-http = httpx.Client(timeout=45)
+PROVIDER_TIMEOUT = 3.5  # the provider normally answers in under 1 s; 45 s kept a stuck request open for nearly a minute
+http = httpx.Client(timeout=PROVIDER_TIMEOUT)
 LEDGER: list[dict] = []
 REG_RE = re.compile(r"^[0-9]{2}[A-Z]{4}[0-9]{4}[A-Z]{2}[0-9]{3}$")
 _lock = threading.Lock()
@@ -110,7 +111,15 @@ def run_check(org: str, submission_id: str | None, req: CheckRequest, reg: str):
              org, submission_id, req.registration_number, req.director_name)
     started = time.monotonic()
     # Fresh X-Call-Id per request: the provider's keys are shared across all our customers.
-    resp = http.post(f"{PROVIDER_URL}/api/v3/entity/fetch", json={"brn": reg}, headers={"X-Call-Id": str(uuid.uuid4())})
+    try:
+        resp = http.post(f"{PROVIDER_URL}/api/v3/entity/fetch", json={"brn": reg},
+                         headers={"X-Call-Id": str(uuid.uuid4())}, timeout=PROVIDER_TIMEOUT)
+    except httpx.TimeoutException:
+        log.warning("source_timeout org=%s submission_id=%s", org, submission_id)
+        return "REGISTRY_TIMEOUT", "The registry did not answer in time.", None
+    except httpx.HTTPError:
+        log.warning("source_unreachable org=%s submission_id=%s", org, submission_id)
+        return "REGISTRY_FAILURE", "The registry could not be reached.", None
     log.info("source_reply http=%s elapsed_ms=%d body=%s",
              resp.status_code, (time.monotonic() - started) * 1000, resp.text)
     error_code, message, data = outcome(resp)
