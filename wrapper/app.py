@@ -25,6 +25,14 @@ log = logging.getLogger("wrapper")
 
 app = FastAPI(title="Registry validation API")
 http = httpx.Client(timeout=3.5)
+ATTEMPT_TIMEOUT = 3.5  # one provider call
+TOTAL_BUDGET = 11.0  # whole request, retries included
+MAX_ATTEMPTS = 3
+BACKOFF = 0.3  # seconds, doubled each retry
+BREAKER_THRESHOLD = 3  # consecutive unavailable requests before we stop calling the provider
+BREAKER_COOLDOWN = 30.0
+now, sleep = time.monotonic, time.sleep  # indirection so tests can drive the clock
+_breaker = {"fails": 0, "opened_at": None, "probing": False}
 PRICE = Decimal("6.00")
 _lock = threading.Lock()
 _ledger: list[dict] = []  # shortcut: in memory and unbounded; move to a database before real traffic
@@ -94,25 +102,88 @@ def parse_provider(body) -> dict | None:
     return {"entity_name": name, "incorporated_on": parse_date(entity), "entity_status": status}
 
 
-def lookup(reg: str) -> dict | None:
-    # A fresh X-Call-Id per request: the provider's keys are shared by all our customers
+def attempts_exhausted(code: str, message: str) -> Fail:
+    """Record that the provider looks unavailable (feeds the breaker) and build the error to return."""
+    breaker_record(ok=False)
+    return Fail(code, message)
+
+
+def _lookup(reg: str) -> dict | None:
+    """Call the provider with retries. Retry only what cannot bill anyone twice:
+    connection failures, provider 5xx and truncated JSON, always under the same X-Call-Id so the provider
+    returns its first answer instead of billing again. Never retry a timeout (the provider may have
+    served and billed the lookup), a throttle (it bills those), or a definite answer."""
+    if not breaker_allows():
+        raise Fail("REGISTRY_DOWN", "The registry is unavailable right now. Please retry in a minute.")
+    # One X-Call-Id per request, not per customer id: the provider's keys are shared by all our customers
     # and it replays failures too, so a derived key could leak or freeze an answer.
     headers = {"X-Call-Id": str(uuid.uuid4())}
+    deadline = now() + TOTAL_BUDGET
+    last = Fail("REGISTRY_FAILURE", "The registry could not be reached.")
+    for attempt in range(MAX_ATTEMPTS):
+        remaining = deadline - now()
+        if remaining <= 0:
+            break
+        try:
+            resp = http.post(f"{PROVIDER_URL}/api/v3/entity/fetch", json={"brn": reg}, headers=headers,
+                             timeout=min(ATTEMPT_TIMEOUT, remaining))
+        except httpx.TimeoutException:
+            raise attempts_exhausted("REGISTRY_TIMEOUT", "The registry did not answer in time.") from None
+        except httpx.ConnectError:
+            last = Fail("REGISTRY_FAILURE", "The registry could not be reached.")
+        except httpx.HTTPError:
+            raise attempts_exhausted("REGISTRY_FAILURE", "The registry could not be reached.") from None
+        else:
+            if resp.status_code >= 500:
+                last = Fail("REGISTRY_FAILURE", "The registry lookup could not be completed.")
+            else:
+                try:
+                    body = resp.json() if resp.status_code == 200 else None
+                except ValueError:
+                    last = Fail("REGISTRY_FAILURE", "The registry returned an unusable answer.")
+                else:
+                    breaker_record(ok=True)  # it answered, even if the answer is "no"
+                    if resp.status_code == 429:
+                        raise Fail("REGISTRY_THROTTLED", "Too many requests. Please slow down and retry later.")
+                    if resp.status_code != 200:
+                        raise Fail("REGISTRY_FAILURE", "The registry lookup could not be completed.")
+                    return parse_provider(body)
+        if attempt < MAX_ATTEMPTS - 1:
+            sleep(min(BACKOFF * 2 ** attempt, max(deadline - now(), 0)))
+    if now() >= deadline:
+        raise attempts_exhausted("REGISTRY_TIMEOUT", "The registry did not answer in time.")
+    raise attempts_exhausted(last.error_code, last.message)
+
+
+def lookup(reg: str) -> dict | None:
     try:
-        resp = http.post(f"{PROVIDER_URL}/api/v3/entity/fetch", json={"brn": reg}, headers=headers)
-    except httpx.TimeoutException:
-        raise Fail("REGISTRY_TIMEOUT", "The registry did not answer in time.") from None
-    except httpx.HTTPError:
-        raise Fail("REGISTRY_FAILURE", "The registry could not be reached.") from None
-    if resp.status_code == 429:
-        raise Fail("REGISTRY_THROTTLED", "Too many requests. Please slow down and retry later.")
-    if resp.status_code != 200:
-        raise Fail("REGISTRY_FAILURE", "The registry lookup could not be completed.")
-    try:
-        body = resp.json()
-    except ValueError:
-        raise Fail("REGISTRY_FAILURE", "The registry returned an unusable answer.") from None
-    return parse_provider(body)
+        return _lookup(reg)
+    except Fail:
+        raise
+    except Exception:
+        breaker_record(ok=False)  # a crash must not leave a half-open probe pending forever
+        raise
+
+
+def breaker_allows() -> bool:
+    with _lock:
+        if _breaker["opened_at"] is None:
+            return True
+        if now() - _breaker["opened_at"] < BREAKER_COOLDOWN or _breaker["probing"]:
+            return False
+        _breaker["probing"] = True  # cooldown over: let exactly one request probe the provider
+        return True
+
+
+def breaker_record(ok: bool) -> None:
+    with _lock:
+        _breaker["probing"] = False
+        if ok:
+            _breaker.update(fails=0, opened_at=None)
+        else:
+            _breaker["fails"] += 1
+            if _breaker["fails"] >= BREAKER_THRESHOLD:
+                _breaker["opened_at"] = now()
 
 
 def run_lookup(org: str, submission_id: str | None, reg: str):
