@@ -86,7 +86,7 @@ Whole suite on the fixed code: `64 passed in 10.53s`.
 
 ## Real time spent
 
-_Fill in before submitting._
+About 4 hours in total, including my own review and re-testing of every commit. The first draft was written with an AI assistant (see `docs/AI_USE.md`).
 
 ## What is left
 
